@@ -1,96 +1,117 @@
-import os
+import json
 import time
-import orjson
 import requests
+import os
 from kafka import KafkaConsumer
+from datetime import datetime
 
-bootstrap_servers = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "kafka:9092")
-topic = os.getenv("TOPIC", "demo.events")
-core_url_base = os.getenv("FIREBOLT_CORE_URL", "http://host.docker.internal:3473")
-db = os.getenv("FIREBOLT_DB", "demo_db")
-table = os.getenv("FIREBOLT_TABLE", "demo_events")
+# Configuration
+KAFKA_BOOTSTRAP_SERVERS = os.getenv('KAFKA_BOOTSTRAP_SERVERS', 'localhost:9092')
+TOPIC = os.getenv('TOPIC', 'demo.events')
+FIREBOLT_CORE_URL = os.getenv('FIREBOLT_CORE_URL', 'http://localhost:3473')
+FIREBOLT_DB = os.getenv('FIREBOLT_DB', 'demo_db')
+FIREBOLT_TABLE = os.getenv('FIREBOLT_TABLE', 'demo_events')
 
-def run_sql(sql: str):
-    url = f"{core_url_base}?database={db}"
-    resp = requests.post(url, data=sql.encode("utf-8"), timeout=10)
-    resp.raise_for_status()
-    return resp.text
-
-# Ensure DB/table exist (idempotent)
-try:
-    requests.post(core_url_base, data=f"CREATE DATABASE IF NOT EXISTS \"{db}\";".encode("utf-8"), timeout=10).raise_for_status()
-    run_sql(
-        f"CREATE TABLE IF NOT EXISTS \"{table}\" (\n"
-        f"  event_id INT,\n"
-        f"  user_id INT,\n"
-        f"  event_type TEXT,\n"
-        f"  event_ts TEXT,\n"
-        f"  payload TEXT\n"
-        f");"
-    )
-except Exception as e:
-    print(f"sink init DDL error: {e}", flush=True)
-
-# Probe connection
-try:
-    out = run_sql("SELECT 1;")
-    print(f"sink connected to Firebolt Core: {out.strip()}", flush=True)
-except Exception as e:
-    print(f"sink cannot reach Firebolt Core: {e}", flush=True)
-
-consumer = None
-for _ in range(60):
+def insert_to_firebolt(events_batch):
+    """Insert batch of events to Firebolt"""
+    if not events_batch:
+        return
+    
+    # Build INSERT statement with all the rich fields
+    values = []
+    for event in events_batch:
+        # Extract all fields with proper NULL handling
+        event_id = event.get('event_id', 0)
+        user_id = event.get('user_id', 0) 
+        event_type = event.get('event_type', 'unknown')
+        event_timestamp = event.get('event_timestamp', datetime.now().isoformat())
+        country = event.get('country', '')
+        city = event.get('city', '')
+        product_id = event.get('product_id') or 'NULL'
+        product_name = event.get('product_name', '')
+        category = event.get('category', '')
+        revenue = event.get('revenue', 0)
+        device_type = event.get('device_type', '')
+        browser = event.get('browser', '')
+        session_id = event.get('session_id', '')
+        page_url = event.get('page_url', '')
+        referrer = event.get('referrer', '')
+        
+        # Format values properly for SQL
+        values.append(f"({event_id}, {user_id}, '{event_type}', '{event_timestamp}', "
+                     f"'{country}', '{city}', {product_id}, '{product_name}', '{category}', "
+                     f"{revenue}, '{device_type}', '{browser}', '{session_id}', '{page_url}', '{referrer}')")
+    
+    values_str = ',\n  '.join(values)
+    
+    sql = f"""
+    INSERT INTO {FIREBOLT_TABLE} (
+      event_id, user_id, event_type, event_timestamp, country, city,
+      product_id, product_name, category, revenue, device_type,
+      browser, session_id, page_url, referrer
+    ) VALUES 
+      {values_str}
+    """
+    
     try:
-        consumer = KafkaConsumer(
-            topic,
-            bootstrap_servers=bootstrap_servers.split(","),
-            value_deserializer=lambda v: orjson.loads(v),
-            auto_offset_reset="earliest",
-            enable_auto_commit=True,
-            group_id="firebolt-sink-demo",
-            consumer_timeout_ms=2000,
-            request_timeout_ms=30000,
-            session_timeout_ms=10000,
-            max_poll_interval_ms=300000,
+        response = requests.post(
+            f"{FIREBOLT_CORE_URL}?database={FIREBOLT_DB}",
+            data=sql,
+            headers={"Content-Type": "application/sql"},
+            timeout=30
         )
-        break
+        
+        if response.status_code == 200:
+            print(f"✅ Inserted {len(events_batch)} events into Firebolt")
+            return True
+        else:
+            print(f"❌ Firebolt insert failed: {response.status_code} - {response.text}")
+            return False
+            
     except Exception as e:
-        print(f"sink waiting for Kafka: {e}", flush=True)
-        time.sleep(1)
+        print(f"❌ Error inserting to Firebolt: {e}")
+        return False
 
-if consumer is None:
-    raise RuntimeError("Failed to connect to Kafka after retries")
-
-consumed = 0
-while True:
+def main():
+    print(f"🚀 Starting enhanced sink")
+    print(f"📨 Kafka: {KAFKA_BOOTSTRAP_SERVERS}")
+    print(f"📊 Topic: {TOPIC}")
+    print(f"💾 Firebolt: {FIREBOLT_CORE_URL}")
+    
+    # Create Kafka consumer
+    consumer = KafkaConsumer(
+        TOPIC,
+        bootstrap_servers=KAFKA_BOOTSTRAP_SERVERS.split(','),
+        value_deserializer=lambda x: json.loads(x.decode('utf-8')),
+        auto_offset_reset='earliest',
+        group_id='firebolt-sink'
+    )
+    
+    events_batch = []
+    batch_size = 10
+    last_insert_time = time.time()
+    
     try:
-        for msg in consumer:
-            evt = msg.value
-            consumed += 1
-            if consumed % 10 == 0:
-                print(f"sink consumed {consumed} messages", flush=True)
-            event_id = int(evt.get("event_id", 0))
-            user_id = int(evt.get("user_id", 0))
-            event_type = str(evt.get("event_type", ""))
-            event_ts = str(evt.get("event_ts", ""))
-            payload_json = orjson.dumps(evt.get("payload", evt)).decode("utf-8")
-            event_type_sql = event_type.replace("'", "''")
-            event_ts_sql = event_ts.replace("'", "''")
-            payload_sql = payload_json.replace("'", "''")
-            sql = (
-                f"INSERT INTO \"{table}\" (event_id, user_id, event_type, event_ts, payload) VALUES ("
-                f"{event_id}, {user_id}, '{event_type_sql}', '{event_ts_sql}', '{payload_sql}'"
-                f");"
-            )
-            try:
-                run_sql(sql)
-            except Exception as e:
-                print(f"sink insert error: {e}", flush=True)
-                time.sleep(0.2)
-                continue
-        # small pause to avoid tight loop when timed out
-        time.sleep(0.2)
+        for message in consumer:
+            event = message.value
+            events_batch.append(event)
+            
+            print(f"📨 Consumed event: {event.get('event_type', 'unknown')} from user {event.get('user_id', 0)}")
+            
+            # Insert batch when full or after timeout
+            if len(events_batch) >= batch_size or (time.time() - last_insert_time) > 5:
+                if insert_to_firebolt(events_batch):
+                    events_batch = []
+                    last_insert_time = time.time()
+                else:
+                    print("⚠️ Insert failed, retrying...")
+                    time.sleep(2)
+                    
+    except KeyboardInterrupt:
+        print("🛑 Stopping sink...")
     except Exception as e:
-        print(f"sink loop error: {e}", flush=True)
-        time.sleep(1)
-        continue
+        print(f"❌ Consumer error: {e}")
+        time.sleep(5)  # Wait before restart
+
+if __name__ == "__main__":
+    main()

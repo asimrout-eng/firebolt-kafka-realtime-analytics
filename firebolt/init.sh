@@ -1,10 +1,8 @@
-# Create a debug version of init.sh
 #!/usr/bin/env bash
 set -euo pipefail
 
 FIREBOLT_CORE_URL_BASE=${FIREBOLT_CORE_URL:-http://localhost:3473}
 DB=${FIREBOLT_DB:-demo_db}
-TABLE=${FIREBOLT_TABLE:-demo_events}
 
 run_sql() {
   local sql="$1"
@@ -13,29 +11,29 @@ run_sql() {
   echo ""
 }
 
-echo "Creating database $DB if not exists..."
-echo "Executing: CREATE DATABASE IF NOT EXISTS \"$DB\";"
+echo "Creating database $DB..."
 curl -sS "${FIREBOLT_CORE_URL_BASE}" --data-binary "CREATE DATABASE IF NOT EXISTS \"$DB\";"
-echo ""
 
-echo "Creating table $DB.$TABLE if not exists..."
-# Fixed SQL without \n characters and with PRIMARY INDEX
-run_sql "CREATE TABLE IF NOT EXISTS \"$TABLE\" (
+echo "Creating enhanced demo_events table..."
+# Drop and recreate with rich structure
+run_sql "DROP TABLE IF EXISTS demo_events;"
+
+run_sql "CREATE TABLE demo_events (
   event_id INT,
   user_id INT,
   event_type TEXT,
-  event_ts TEXT,
-  payload TEXT
+  event_timestamp TIMESTAMP,
+  country TEXT,
+  city TEXT,
+  product_id INT,
+  product_name TEXT,
+  category TEXT,
+  revenue NUMERIC(10,2),
+  device_type TEXT,
+  browser TEXT,
+  session_id TEXT,
+  page_url TEXT,
+  referrer TEXT
 ) PRIMARY INDEX event_id;"
 
-echo "Verifying table creation..."
-run_sql "SHOW TABLES;"
-
-echo "Done."
-EOF
-
-# Make it executable
-chmod +x firebolt/init.sh
-
-# Run the debug version
-bash firebolt/init.sh
+echo "Database and enhanced table created!"
